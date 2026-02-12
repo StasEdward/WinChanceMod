@@ -18,8 +18,37 @@ LOG_FILE_PATH = os.path.abspath('./mods/logs/WinChanceMod.log')
 
 class BattleAPIClient(object):
     """Клиент для отправки данных боев на API"""
-    
-    def __init__(self, api_url, api_token=None,api_account_id=None,api_nickname=None,api_config=None):
+
+    @staticmethod
+    def load_api_config():
+        config_path = './mods/configs/mod_winchance/mod_winchance.json'
+        if os.path.exists(config_path):
+            with open(config_path, 'r') as f:
+                try:
+                    config = json.load(f)
+                    return config.get('api', {})
+                except Exception:
+                    return {}
+        return {}
+
+    @staticmethod
+    def save_api_config(api_data):
+        config_path = './mods/configs/mod_winchance/mod_winchance.json'
+        config_dir = os.path.dirname(config_path)
+        if not os.path.exists(config_dir):
+            os.makedirs(config_dir)
+        config = {}
+        if os.path.exists(config_path):
+            with open(config_path, 'r') as f:
+                try:
+                    config = json.load(f)
+                except Exception:
+                    config = {}
+        config['api'] = api_data
+        with open(config_path, 'w') as f:
+            json.dump(config, f, indent=2)
+
+    def __init__(self, api_url, api_token=None, api_account_id=None, api_nickname=None, api_config=None):
         """
         Args:
             api_url (str): URL API сервера
@@ -85,6 +114,51 @@ class BattleAPIClient(object):
                 'rawJson': raw_json
             }
             self._send_async('POST', '/api/BattlesRaw', api_data)
+
+            # Load and send loadouts info
+            save_dir = os.path.abspath('./mods/configs/mod_winchance/tank_info/')
+            shells_file = os.path.join(save_dir, 'shells_{}.json'.format(battle_id))
+            equip_file = os.path.join(save_dir, 'equipment_and_devices_{}.json'.format(battle_id))
+            
+            shells_content = ""
+            equip_content = ""
+            
+            # Read shells file
+            if os.path.exists(shells_file):
+                try:
+                    with open(shells_file, 'r') as f:
+                        shells_content = f.read()
+                except Exception as e:
+                    self.err("Failed to read shells file: {}".format(e))
+            
+            # Read equipment and devices file
+            if os.path.exists(equip_file):
+                try:
+                    with open(equip_file, 'r') as f:
+                        equip_content = f.read()
+                except Exception as e:
+                    self.err("Failed to read equipment file: {}".format(e))
+
+            # Send to BattleLoadouts API if files existed
+            if shells_content or equip_content:
+                loadout_data = {
+                    "ArenaUniqueId": battle_id,
+                    "AccountId": account_id,
+                    "Shells": shells_content,
+                    "EquipmentAndDevices": equip_content
+                }
+                self.log("Sending battle loadouts for {}".format(battle_id))
+                self._send_async('POST', '/api/BattleLoadouts', loadout_data)
+
+            # Delete files after reading (the data is now in memory strings)
+            try:
+                if os.path.exists(shells_file):
+                    os.remove(shells_file)
+                if os.path.exists(equip_file):
+                    os.remove(equip_file)
+            except Exception as e:
+                self.err("Failed to delete loadout files: {}".format(e))
+
             return True
         except Exception as e:
             self.err("Failed to send raw battle result: {}".format(e))
@@ -132,11 +206,15 @@ class BattleAPIClient(object):
                     except urllib2.HTTPError as e:
                         self.err("HTTP Error {}: {}".format(e.code, e.reason))
                         try:
-                            error_data = json.load(e)
-                            self.err("Error details: {}".format(error_data))
-                        except:
+                            body = e.read()
+                            self.err("Server response body: {}".format(body))
+                            try:
+                                error_data = json.loads(body)
+                                self.err("Error details (parsed): {}".format(error_data))
+                            except Exception:
+                                pass
+                        except Exception:
                             pass
-                        
                         # Если ошибка клиента (4xx), не ретраим (кроме таймаута мб, но пока так)
                         if 400 <= e.code < 500:
                             self.err("Client error (4xx), aborting retries.")
@@ -175,21 +253,27 @@ class BattleAPIClient(object):
             bool: True если API доступен (отвечает), False иначе
         """
         try:
-            url = self.api_url + '/api/health'
-            
+            url = self.api_url + '/health'
             try:
                 response = urllib2.urlopen(url, timeout=5)
                 return True
             except urllib2.HTTPError as e:
                 # Если 401 - сервер отвечает, просто требует авторизацию
+                try:
+                    body = e.read()
+                    self.err("Server response body: {}".format(body))
+                except Exception:
+                    pass
                 if e.code == 401:
                     return True
                 else:
                     self.err("API returned unexpected status: {}".format(e.code))
+                    self.log("Testing connection to API at {}".format(url)) 
                     return False
-                
+            
         except Exception as e:
             self.err("Connection test failed: {}".format(e))
+            self.log("Connection URL: {}".format(url)) 
             return False
     
     def get_player_info(self):
@@ -232,10 +316,11 @@ class BattleAPIClient(object):
         """
         try:
             # Получаем информацию об игроке
+            self.log("Starting registration process...")
             player_info = self.get_player_info()
             if not player_info:
                 return None
-            
+            self.log("Registering player info: {}".format(player_info))
             url = "{}/api/auth/register".format(self.api_url)
             
             # Данные для регистрации
@@ -273,7 +358,7 @@ class BattleAPIClient(object):
                     self.api_config['region'] = player_info['region']
                     
                     # Сохраняем конфиг
-                    self.save_api_config()
+                    self.save_api_config(self.api_config)
                 
                 return token
             else:
@@ -292,28 +377,11 @@ class BattleAPIClient(object):
             self.err(traceback.format_exc())
             return None
     
-    def save_api_config(self):
-        """Сохраняет конфигурацию API"""
-        try:
-            config_path = './mods/configs/mod_winchance/mod_winchance_api.json'
-            
-            # Создаем директорию если не существует
-            config_dir = os.path.dirname(config_path)
-            if not os.path.exists(config_dir):
-                os.makedirs(config_dir)
-            
-            with codecs.open(config_path, 'w', 'utf-8-sig') as f:
-                json.dump(self.api_config if self.api_config else {}, f, indent=2, ensure_ascii=False)
-            
-            return True
-            
-        except Exception as e:
-            self.err("Error saving API config: {}".format(e))
-            return False
+    # Удалён старый метод save_api_config, используйте статический save_api_config(api_data)
     
     def check_and_register_if_needed(self):
         """
-        Проверяет наличие токена и регистрируется если нужно
+        Проверяет наличие токена и регистрируется если нужно. Если токен невалиден — обновляет его.
         
         Returns:
             bool: True если токен есть или получен успешно
@@ -322,24 +390,44 @@ class BattleAPIClient(object):
             # Если интеграция отключена - не регистрируемся
             if not self.api_config or not self.api_config.get('enabled'):
                 return False
-            
+
             # Проверяем наличие токена
             if self.api_config.get('token'):
                 # Обновляем локальные переменные из конфига
                 self.api_token = self.api_config.get('token')
                 self.api_account_id = self.api_config.get('account_id')
                 self.api_nickname = self.api_config.get('nickname')
-                return True
-            
-            # Пытаемся зарегистрироваться
+                # Проверяем валидность токена через test_connection
+                test_ok = self.test_connection()
+                if test_ok:
+                    return True
+                else:
+                    self.log("Token invalid or expired, trying to re-register...")
+                    token = self.register_in_api()
+                    if token:
+                        self.log("Token refreshed via registration!")
+                        # Проверяем ещё раз
+                        if self.test_connection():
+                            return True
+                        else:
+                            self.err("Token refresh failed: test_connection still fails after registration.")
+                            return False
+                    else:
+                        self.err("Token refresh failed: registration did not return token.")
+                        return False
+
+            # Если токена нет — регистрируемся
             token = self.register_in_api()
-            
             if token:
                 self.log("Automatic registration successful!")
-                return True
+                if self.test_connection():
+                    return True
+                else:
+                    self.err("Token received but test_connection failed after registration.")
+                    return False
             else:
                 return False
-                
+
         except Exception as e:
             self.err("Error in check_and_register_if_needed: {}".format(e))
             return False

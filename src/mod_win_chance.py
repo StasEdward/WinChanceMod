@@ -22,15 +22,47 @@ MOD_NAME = "WinChanceMod"
 MOD_VERSION = "1.2.0"
 APPLICATION_ID = "d8e40cfdafb13e426126fd330b61e104"  # User must replace this!
 
-# API Configuration
-API_CONFIG = {
-    'api_url': 'https://wot.stasev.dev',  # URL вашего API
-    'region': 'EU',
-    'enabled': True,  # Включить/выключить отправку на API
-    'token': None,  # Токен авторизации (опционально)
-    'nickname': None,
-    'account_id': None
+
+
+# Дефолтные значения конфига
+DEFAULT_CONFIG = {
+    'posX': 0.75,
+    'posY': 0.05,
+    'api': {
+        'api_url': 'https://wot.stasev.dev',
+        'region': 'EU',
+        'enabled': True,
+        'token': None,
+        'nickname': None,
+        'account_id': None
+    }
 }
+
+# Глобальный путь к конфигу
+CONFIG_PATH = './mods/configs/mod_winchance/mod_winchance.json'
+
+def ensure_config_exists():
+    """Если файла нет — создать с дефолтными значениями."""
+    config_dir = os.path.dirname(CONFIG_PATH)
+    if not os.path.exists(config_dir):
+        os.makedirs(config_dir)
+    if not os.path.exists(CONFIG_PATH):
+        try:
+            import json
+            with open(CONFIG_PATH, 'w') as f:
+                json.dump(DEFAULT_CONFIG, f, indent=2)
+        except Exception as e:
+            print("[WinChanceMod] Error creating default config: {}".format(e))
+
+def load_config_from_file():
+    """Читает конфиг только из файла (предполагается, что он уже есть)."""
+    import json
+    with open(CONFIG_PATH, 'r') as f:
+        return json.load(f)
+
+# Гарантируем наличие файла и читаем его
+ensure_config_exists()
+API_CONFIG = load_config_from_file().get('api', DEFAULT_CONFIG['api'])
 
 # Logging configuration
 LOG_FILE_PATH = os.path.abspath('./mods/logs/WinChanceMod.log')
@@ -68,7 +100,7 @@ def debug(msg):
 class StatsFetcher(object):
     def __init__(self, app_id):
         self.app_id = app_id
-        self.base_url = "https://api.worldoftanks.eu/wot/account/info/"
+        self.base_url = "https://api.worldoftanks.eu/wot/account/wtr/"
 
     def fetch_stats(self, account_ids, callback):
         def _worker():
@@ -78,7 +110,7 @@ class StatsFetcher(object):
                     return
                 
                 ids_str = ",".join(map(str, account_ids))
-                url = "{}?application_id={}&account_id={}&fields=global_rating".format(
+                url = "{}?application_id={}&account_id={}&fields=rating".format(
                     self.base_url, self.app_id, ids_str)
                 
                 response = urllib2.urlopen(url, timeout=10)
@@ -286,6 +318,322 @@ class WinChanceMod(object):
                 self.overlay.destroy()
                 self.overlay = None
 
+    def save_tank_details(self, arena_id):
+        """Extracts and saves detailed player tank information, including all characteristics."""
+        try:
+            player = BigWorld.player()
+            if not player or not hasattr(player, 'vehicleTypeDescriptor'):
+                return
+
+            vDesc = player.vehicleTypeDescriptor
+            
+            # Helper to recursively serialize objects
+            def safe_serialize(obj, depth=0, max_depth=3):
+                if depth > max_depth:
+                    return str(obj)
+                
+                if isinstance(obj, (int, float, bool, str, unicode, type(None))):
+                    return obj
+                
+                if isinstance(obj, (list, tuple)):
+                    return [safe_serialize(item, depth + 1, max_depth) for item in obj]
+                
+                if isinstance(obj, dict):
+                    return {str(k): safe_serialize(v, depth + 1, max_depth) for k, v in obj.items()}
+
+                # Attempt to get dictionary of object attributes
+                data = {}
+                try:
+                    # Get all attributes
+                    attrs = dir(obj)
+                    for attr in attrs:
+                        if attr.startswith('_') or attr.startswith('__'):
+                            continue
+                        
+                        # Skip methods and callables
+                        try:
+                            val = getattr(obj, attr)
+                            if callable(val):
+                                continue
+                            
+                            # Filter out complex internal objects that might cause recursion loops or errors
+                            # if not isinstance(val, (int, float, bool, str, unicode, list, tuple, dict, type(None))):
+                            #    # Try to serialize basic objects, but be capable of falling back to str
+                            #    pass
+
+                            data[attr] = safe_serialize(val, depth + 1, max_depth)
+                        except Exception:
+                            continue
+                except:
+                    return str(obj)
+                
+                if not data:
+                    return str(obj)
+                    
+                return data
+
+            # Root structure
+            tank_details = {
+                'arenaUniqueID': float(arena_id),
+                'timestamp': datetime.datetime.now().isoformat(),
+                'compactDescr': vDesc.makeCompactDescr(),
+                'type': safe_serialize(vDesc.type),
+                'hull': safe_serialize(vDesc.hull),
+                'chassis': safe_serialize(vDesc.chassis),
+                'turret': safe_serialize(vDesc.turret),
+                'gun': safe_serialize(vDesc.gun),
+                'engine': safe_serialize(vDesc.engine),
+                'fuelTank': safe_serialize(vDesc.fuelTank),
+                'radio': safe_serialize(vDesc.radio),
+            }
+
+            # Ensure save directory exists early on
+            save_dir = os.path.abspath('./mods/configs/mod_winchance/tank_info/')
+            if not os.path.exists(save_dir):
+                os.makedirs(save_dir)
+
+            # Optional Devices (Equipment) logic
+            # We try to extract everything possible from the EquipmentUnit specifically
+            equipment_details = []
+            if hasattr(vDesc, 'optionalDevices'):
+                for idx, dev in enumerate(vDesc.optionalDevices):
+                    if dev is not None:
+                        # Serialize the object itself
+                        serialized_dev = safe_serialize(dev)
+                        
+                        # Manually attempt to fetch specific interesting properties if safe_serialize missed them
+                        # or if they are computed properties/methods
+                        extra_props = {
+                             'slot_index': idx,
+                             'is_modernized': getattr(dev, 'isModernized', None),
+                             'is_trophy': getattr(dev, 'isTrophy', None),
+                             'is_regular': getattr(dev, 'isRegular', None),
+                             'level': getattr(dev, 'level', None),
+                             'archetype': getattr(dev, 'archetype', None),
+                             'shortUserString': getattr(dev, 'shortUserString', None),
+                             'tags': list(dev.tags) if hasattr(dev, 'tags') else None,
+                             'compactDescr': dev.compactDescr if hasattr(dev, 'compactDescr') else None,
+                             'kpi': safe_serialize(dev.kpi) if hasattr(dev, 'kpi') else None
+                        }
+                        
+                        # Merge manual props into serialized data (manual takes precedence if needed, or just adds)
+                        if isinstance(serialized_dev, dict):
+                            serialized_dev.update({k: v for k, v in extra_props.items() if v is not None})
+                            equipment_details.append(serialized_dev)
+                        else:
+                            equipment_details.append({'base': serialized_dev, 'extra': extra_props})
+                    else:
+                        equipment_details.append(None)
+            tank_details['optionalDevices_detailed'] = equipment_details
+
+            # Battle Boosters (Directives) - often in 'boosters' or part of equipment layout
+            if hasattr(vDesc, 'boosters'):
+                 tank_details['boosters'] = safe_serialize(vDesc.boosters)
+            
+            # Checks for specific 'Loadout' related properties that might exist in newer clients
+            potential_loadout_attrs = ['loadout', 'layout', 'setup', 'battleBoosters', 'siegeMode', 'postProgression']
+            for attr in potential_loadout_attrs:
+                if hasattr(vDesc, attr):
+                    tank_details[attr] = safe_serialize(getattr(vDesc, attr))
+
+            # Explicitly format shells separately to ensure we get specific properties clearly
+            # even if the generic serializer missed them or format is weird.
+            # Explicitly format shells separately to ensure we get specific properties clearly
+            # even if the generic serializer missed them or format is weird.
+            shells_debug = []
+            if hasattr(vDesc, 'gun') and hasattr(vDesc.gun, 'shots'):
+                for shot in vDesc.gun.shots:
+                    shell = shot.shell
+                    
+                    # Safe extraction helper
+                    def get_attr_safe(obj, attr, default=None):
+                        return getattr(obj, attr, default)
+
+                    # Try to find damage on shell or shot
+                    damage_val = get_attr_safe(shell, 'damage')
+                    if damage_val is None:
+                        # Sometimes damage might be on the shot itself?
+                        damage_val = get_attr_safe(shot, 'damage')
+                    
+                    # Process damage value
+                    damage_str = str(damage_val)
+                    damage_avg = 0
+                    if isinstance(damage_val, (tuple, list)) and len(damage_val) > 0:
+                        damage_avg = damage_val[0]
+                    elif isinstance(damage_val, (int, float)):
+                        damage_avg = damage_val
+
+                    # Try to find piercing on shot or shell
+                    piercing_val = get_attr_safe(shot, 'piercingPower')
+                    if piercing_val is None:
+                        piercing_val = get_attr_safe(shell, 'piercingPower')
+                    
+                    shell_data = {
+                         'userString': get_attr_safe(shell, 'userString', 'Unknown'),
+                         'name': get_attr_safe(shell, 'name', 'Unknown'),
+                         'kind': get_attr_safe(shell, 'kind', 'Unknown'),
+                         'damage_obj': damage_str, 
+                         'damage_avg': damage_avg,
+                         'caliber': get_attr_safe(shell, 'caliber', 0),
+                         'piercingPower': str(piercing_val), 
+                         'speed': get_attr_safe(shot, 'speed', 0),
+                         'maxDistance': get_attr_safe(shot, 'maxDistance', 0)
+                    }
+                    shells_debug.append(shell_data)
+            tank_details['shells_debug'] = shells_debug
+
+            # Physics logic
+            if hasattr(vDesc, 'physics'):
+                 tank_details['physics'] = safe_serialize(vDesc.physics)
+
+            # Consumables (Attempts to find them via simple attribute check on player or vDesc)
+            # In battle they might be in player.equipment or similar
+            try:
+                # Try finding consumables via GUI Session Provider (Standard GUI method)
+                from skeletons.gui.battle_session import IBattleSessionProvider
+                sessionProvider = dependency.instance(IBattleSessionProvider)
+                
+                # Consumables/Equipment
+                if sessionProvider.shared.equipments:
+                    ctrl = sessionProvider.shared.equipments
+                    # dump ordered equipment
+                    # The getOrderedEquipmentsLayout might return list of (intCD, count) or objects
+                    # We have to check what methods are available.
+                    # Usually, getOrderedEquipmentsLayout doesn't exist on shared controller, 
+                    # but getEquipments() might.
+                    
+                    # Try to inspect the controller for useful data
+                    equipment_ctrl_dump = {}
+                    
+                    if hasattr(ctrl, 'getEquipments'):
+                        equipments_dict = ctrl.getEquipments()
+                        equipment_ctrl_dump['getEquipments'] = safe_serialize(equipments_dict)
+                            
+                    tank_details['gui_session_equipments'] = equipment_ctrl_dump
+
+                # Ammo / Shells via GUI (often more accurate stats)
+                if sessionProvider.shared.ammo:
+                    ammo_ctrl = sessionProvider.shared.ammo
+                    
+                    if hasattr(ammo_ctrl, 'getOrderedShellsLayout'):
+                        try:
+                            layout = ammo_ctrl.getOrderedShellsLayout()
+                            # Layout item: (intCD, descriptor, quantity, quantityInClip, gunSettings, isInfinite)
+                            
+                            shells_detailed = []
+                            simple_shells_dump = []
+                            
+                            for item in layout:
+                                intCD = item[0]
+                                descr = item[1]
+                                quantity = item[2]
+                                
+                                # Extract stats safely
+                                avg_damage = 0
+                                if hasattr(descr, 'damage'):
+                                    d = descr.damage
+                                    if isinstance(d, (tuple, list)) and len(d) > 0:
+                                        avg_damage = d[0]
+                                    elif isinstance(d, (int, float)):
+                                        avg_damage = d
+                                
+                                avg_piercing = 0
+                                if hasattr(descr, 'piercingPower'):
+                                    p = descr.piercingPower
+                                    if isinstance(p, (tuple, list)) and len(p) > 0:
+                                        avg_piercing = p[0]
+                                    elif isinstance(p, (int, float)):
+                                        avg_piercing = p
+
+                                shell_info = {
+                                    'intCD': intCD,
+                                    'name': getattr(descr, 'name', 'Unknown'),
+                                    'userString': getattr(descr, 'userString', 'Unknown'),
+                                    'kind': getattr(descr, 'kind', 'Unknown'),
+                                    'damage': avg_damage,
+                                    'piercingPower': avg_piercing,
+                                    'quantity': quantity
+                                }
+                                shells_detailed.append(shell_info)
+                                simple_shells_dump.append(intCD)
+
+                            tank_details['gui_session_ammo_detailed'] = shells_detailed
+                            
+                            # Save simple shells list to file
+                            shells_file_path = os.path.join(save_dir, 'shells_{}.json'.format(arena_id))
+                            with open(shells_file_path, 'w') as f:
+                                json.dump(shells_detailed, f, indent=2, ensure_ascii=False)
+                            log("Shells detailed info saved to {}".format(shells_file_path))
+
+                        except Exception as e:
+                            log("Error processing ammo layout: {}".format(e))
+                            tank_details['gui_session_ammo_error'] = str(e)
+
+                # Optional Devices via vehicle_getter (Battle Control)
+                try:
+                    from gui.battle_control import vehicle_getter
+                    opt_devices = vehicle_getter.getOptionalDevices()
+                    
+                    devices_dump = []
+                    device_ids = []
+                    for dev in opt_devices:
+                        if dev is not None:
+                            intCD = getattr(dev, 'compactDescr', 0)
+                            devices_dump.append({
+                                'name': getattr(dev, 'name', 'Unknown'),
+                                'userString': getattr(dev, 'userString', 'Unknown'),
+                                'intCD': intCD
+                            })
+                            device_ids.append(intCD)
+                        else:
+                            devices_dump.append(None)
+                            device_ids.append(None)
+                    
+                    tank_details['gui_vehicle_getter_devices'] = devices_dump
+                    
+                except Exception as e:
+                    log("Error getting devices via vehicle_getter: {}".format(e))
+                    device_ids = []
+
+                # Combine Equipment (Consumables) and Devices into one file
+                try:
+                    combined_data = {
+                        'equipmentIDs': [], # populated from consumables logic above
+                        'optionalDeviceIDs': device_ids
+                    }
+                    
+                    # Re-extract consumables IDs from the collected data if available
+                    if 'gui_session_equipments' in tank_details and 'getEquipments' in tank_details['gui_session_equipments']:
+                         eq_data = tank_details['gui_session_equipments']['getEquipments']
+                         # safe_serialize might return dict or something else, but we know it came from dict
+                         if isinstance(eq_data, dict):
+                             combined_data['equipmentIDs'] = [int(k) for k in eq_data.keys()]
+
+                    combined_file_path = os.path.join(save_dir, 'equipment_and_devices_{}.json'.format(arena_id))
+                    with open(combined_file_path, 'w') as f:
+                        json.dump(combined_data, f, indent=2)
+                    log("Combined equipment and devices saved to {}".format(combined_file_path))
+                    
+                except Exception as e:
+                    log("Error saving combined equipment file: {}".format(e))
+
+            except Exception as e: 
+                tank_details['gui_session_error'] = str(e)
+                log("Error accessing GUI session provider: {}".format(e))
+
+            # Save to file
+            file_path = os.path.join(save_dir, 'tank_full_{}.json'.format(arena_id))
+            
+            with open(file_path, 'w') as f:
+                json.dump(tank_details, f, indent=2, ensure_ascii=False)
+                
+            log("Detailed tank info saved to {}".format(file_path))
+
+        except Exception as e:
+            err("Error saving tank details: {}".format(e))
+            import traceback
+            err(traceback.format_exc())           
+
     def calculate_battle_stats(self):
         player = BigWorld.player()
         if not player or not hasattr(player, 'arena'):
@@ -332,6 +680,9 @@ class WinChanceMod(object):
         try:
             if player and hasattr(player, 'arenaUniqueID'):
                 current_arena_id = player.arenaUniqueID
+                # Save player tank details
+                self.save_tank_details(current_arena_id)
+ 
         except Exception as e:
             err("Failed to capture arena_id: {}".format(e))
         
@@ -347,7 +698,7 @@ class WinChanceMod(object):
             #    debug("Team ID: {}".format(acc_id))
                 p_data = data.get(str(acc_id))
                 if p_data:
-                    wgr = p_data.get('global_rating', 0)
+                    wgr = p_data.get('rating', 0)
             #    debug("Player WGR: {}".format(wgr))
                     team_ratings.append(wgr)
                     if wgr > 0:
@@ -357,7 +708,7 @@ class WinChanceMod(object):
             #    debug("Enemy ID: {}".format(acc_id))
                 p_data = data.get(str(acc_id))
                 if p_data:
-                    wgr = p_data.get('global_rating', 0)
+                    wgr = p_data.get('rating', 0)
             #    debug("Enemy WGR: {}".format(wgr))
                     enemy_ratings.append(wgr)
                     if wgr > 0:
@@ -370,11 +721,11 @@ class WinChanceMod(object):
             avg_enemy_wgr = sum(enemy_wgr_xvm) / float(len(enemy_wgr_xvm)) if enemy_wgr_xvm else 0
             
            
-            log("Win Chance: {:.1f}% | Team WGR: {:.0f} | Enemy WGR: {:.0f}".format(chance, avg_team_wgr, avg_enemy_wgr))
+            log("Win Chance: {:.1f}% | Team WTR: {:.0f} | Enemy WTR: {:.0f}".format(chance, avg_team_wgr, avg_enemy_wgr))
             
-            display_text = "Win Chance: {:.1f}%\nTeam WGR: {:.0f} | Enemy WGR: {:.0f}".format(
+            display_text = "Win Chance: {:.1f}%\nTeam WTR: {:.0f} | Enemy WTR: {:.0f}".format(
                     chance, avg_team_wgr, avg_enemy_wgr)
- 
+            log("update_text  {}".format(display_text))
             # Используем overlay вместо show_text
             if self.overlay:
                 self.overlay.update_text(display_text)
@@ -649,44 +1000,46 @@ class DraggableWinChanceWindow(object):
         self.callbackID = None
         
         # Дефолтная позиция (правый верхний угол)
-        self.posX = 0.75
-        self.posY = 0.05
-        
-        self.loadConfig()
+        config = load_config_from_file()
+        self.posX = config.get('posX', 0.75)
+        self.posY = config.get('posY', 0.05)
     
     def loadConfig(self):
-        """Загружает позицию из конфига"""
+        """Загружает позицию из общего конфига, создаёт файл с дефолтами если нужно."""
         try:
-            config_path = './mods/configs/mod_winchance/mod_winchance.json'
-            if os.path.exists(config_path):
-                import json
-                with open(config_path, 'r') as f:
-                    config = json.load(f)
-                    self.posX = config.get('posX', self.posX)
-                    self.posY = config.get('posY', self.posY)
-                    
-                    # Валидация позиции - должна быть в пределах экрана
-                    if self.posX < 0 or self.posX > 1.0:
-                        self.posX = 0.75
-                    if self.posY < 0 or self.posY > 1.0:
-                        self.posY = 0.05
+            config = load_config_from_file()
+            self.posX = config.get('posX', self.posX)
+            self.posY = config.get('posY', self.posY)
+            # Валидация позиции
+            if self.posX < 0 or self.posX > 1.0:
+                self.posX = 0.75
+            if self.posY < 0 or self.posY > 1.0:
+                self.posY = 0.05
         except Exception as e:
             debug("Error loading config: {}".format(e))
     
     def saveConfig(self):
-        """Сохраняет позицию в конфиг"""
+        """Сохраняет позицию в общий конфиг, не затирая другие ключи (например, 'api'). Создаёт папку при необходимости."""
         try:
             import json
             config_path = './mods/configs/mod_winchance/mod_winchance.json'
             config_dir = os.path.dirname(config_path)
             if not os.path.exists(config_dir):
                 os.makedirs(config_dir)
-            
-            config = {
-                'posX': self.posX,
-                'posY': self.posY
-            }
-            
+            # Читаем существующий конфиг, если есть
+            config = {}
+            if os.path.exists(config_path):
+                with open(config_path, 'r') as f:
+                    try:
+                        config = json.load(f)
+                    except Exception:
+                        config = {}
+            # Обновляем только позицию
+            config['posX'] = self.posX
+            config['posY'] = self.posY
+            # Сохраняем вложенный 'api' если был
+            if 'api' not in config:
+                config['api'] = {}
             with open(config_path, 'w') as f:
                 json.dump(config, f, indent=2)
         except Exception as e:
